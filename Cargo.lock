@@ -733,7 +733,7 @@ dependencies = [
  "engine-adapter-server",
  "engine-core",
  "engine-ports",
- "jose-rs",
+ "jose-rs 0.14.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -761,7 +761,7 @@ dependencies = [
  "engine-core",
  "engine-ports",
  "futures-util",
- "jose-rs",
+ "jose-rs 0.13.1",
  "parking_lot",
  "reqwest",
  "rustc-hash",
@@ -788,8 +788,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "engine-ports",
- "jose-rs",
- "kryptering",
+ "jose-rs 0.13.1",
+ "kryptering 0.7.1",
  "parking_lot",
  "rustc-hash",
  "serde",
@@ -1347,7 +1347,38 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hmac",
- "kryptering",
+ "kryptering 0.7.1",
+ "p256",
+ "p384",
+ "p521",
+ "pem-rfc7468",
+ "pkcs8",
+ "rsa",
+ "sec1",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "jose-rs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "546e7f476965cfb465546e7aac0ee4d6d4a559f51bab8832a7efb16c515dd351"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "base64 0.23.1",
+ "cbc",
+ "digest 0.11.3",
+ "ecdsa",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hmac",
+ "kryptering 0.8.3",
  "p256",
  "p384",
  "p521",
@@ -1414,6 +1445,52 @@ name = "kryptering"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db2e58c8139fb2f8bb08b842e89b8d952c88aeeecbd8d3030aa9fa0d91e89512"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "aes-kw",
+ "bp256",
+ "bp384",
+ "cbc",
+ "crypto-bigint",
+ "crypto-primes",
+ "des",
+ "digest 0.11.3",
+ "dsa",
+ "ecdsa",
+ "ed25519-dalek",
+ "ed448-goldilocks",
+ "elliptic-curve",
+ "getrandom 0.4.4",
+ "hkdf",
+ "hmac",
+ "k256",
+ "md-5",
+ "ml-dsa",
+ "ml-kem",
+ "p256",
+ "p384",
+ "p521",
+ "pbkdf2",
+ "pkcs8",
+ "ripemd",
+ "rsa",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "sha3 0.11.0",
+ "signature",
+ "slh-dsa",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "x448",
+ "zeroize",
+]
+
+[[package]]
+name = "kryptering"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4122444bf7fefbea3f655f2b5986cb10da7eb0b3283b5b14e8f5cec6bddd6b58"
 dependencies = [
  "aes",
  "aes-gcm",
