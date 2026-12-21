@@ -28,7 +28,7 @@ siros-oid4vp = { git = "https://github.com/sirosfoundation/siros-wallet-core", r
 # whose serde_json/preserve_order unifies across the whole dependency graph
 # and flips every JSON object's iteration order. The pure feature compiles
 # the identical signing path, and the holder's own JWE seal rides jose-rs.
-siros-wscd-manager = { git = "https://github.com/sirosfoundation/siros-wscd-manager", tag = "v0.15.1", default-features = false, features = ["plugin-softkey-pure"] }
+siros-wscd-manager = { git = "https://github.com/sirosfoundation/siros-wscd-manager", tag = "v0.16.0", default-features = false, features = ["plugin-softkey-pure"] }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
