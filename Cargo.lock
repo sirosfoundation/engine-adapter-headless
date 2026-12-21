@@ -824,7 +824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1880,7 +1880,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2118,7 +2118,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2560,9 +2560,10 @@ dependencies = [
 
 [[package]]
 name = "siros-wscd-manager"
-version = "0.15.1"
-source = "git+https://github.com/sirosfoundation/siros-wscd-manager?tag=v0.15.1#690563688e5b20335f33d70cfcc42f82a04914de"
+version = "0.16.0"
+source = "git+https://github.com/sirosfoundation/siros-wscd-manager?tag=v0.16.0#81ad6aac07668ee9dea6b37d24bea3a8e821b735"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "base64ct",
  "ed25519-dalek",
@@ -2734,10 +2735,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
