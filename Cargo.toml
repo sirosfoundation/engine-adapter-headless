@@ -1,0 +1,50 @@
+[package]
+name = "engine-adapter-headless"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "The headless holder: the engine with policy and a WSCD in place of a screen — the organization's credential custodian for the business wallet (the headless design v0.2's first milestone: engine-core embed + sealed store + softkey custody + policy consent + the WMP peer)"
+repository = "https://github.com/sirosfoundation/engine-adapter-headless"
+
+# The engine crates live in siros-wallet-core. Extracted here, their former
+# `path` deps become `git` deps pinned to one siros-wallet-core rev: cargo
+# clones that repo once and resolves each named crate (and its own intra-repo
+# path deps) from it. Bump all of these together to a newer rev — never
+# to differing revs, or two copies of the engine link at once.
+[dependencies]
+engine-core = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+engine-ports = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+engine-adapter-server = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+wmp-core = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+siros-sdjwt = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+siros-dcql = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+siros-codec = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+# The transaction-data binding rule (T7; EC TS12 v1.0.1 §3.6) — without its
+# default features: the presenter needs no wallet selection.
+siros-transaction-data = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f", default-features = false }
+# The binding rule's wire types (the raw entry item, the response mode).
+siros-oid4vp = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+# plugin-softkey-PURE, not plugin-softkey: the full feature pulls josekit,
+# whose serde_json/preserve_order unifies across the whole dependency graph
+# and flips every JSON object's iteration order. The pure feature compiles
+# the identical signing path, and the holder's own JWE seal rides jose-rs.
+siros-wscd-manager = { git = "https://github.com/sirosfoundation/siros-wscd-manager", tag = "v0.15.1", default-features = false, features = ["plugin-softkey-pure"] }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+jose-rs = { version = "0.13.1", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+# The verifier's own digest crate (siros-verifier-core src/sdjwt.rs hashes
+# with sha2): the presenter tests compute the KB's expected
+# `transaction_data_hashes` by the verifier's implementation, not the
+# wallet's, so the composition is checked across the two sides.
+sha2 = "0.11"
+# The verifier's own base64 alphabet (siros-verifier-core src/sdjwt.rs:
+# base64url without padding), for the same reason as sha2.
+base64 = "0.23"

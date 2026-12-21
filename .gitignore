@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local test/build tooling
+node_modules/
+__pycache__/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Agent worktrees and session scratch — never part of a commit.
+.claude/
+
+# Local holder state (store + WSCD keys), never committed.
+/data/
