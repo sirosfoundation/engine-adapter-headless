@@ -29,6 +29,7 @@ pub mod admin_auth;
 pub mod api;
 pub mod host;
 pub mod policy;
+pub mod responder;
 pub mod store;
 pub mod wscd;
 
@@ -240,6 +241,9 @@ impl RecordSeal for JweSeal {
 pub struct Holder {
     pub server: Arc<EngineServer>,
     pub router: axum::Router,
+    /// The shared API state, so the binary can spawn the auto-present
+    /// responder against the same joined-session store the routes use.
+    pub api: api::Api,
 }
 
 impl Holder {
@@ -300,7 +304,7 @@ impl Holder {
             joined: Arc::new(tokio::sync::Mutex::new(None)),
             session_id: Arc::new(tokio::sync::Mutex::new(None)),
         };
-        let router = api::router(api);
-        Ok(Self { server, router })
+        let router = api::router(api.clone());
+        Ok(Self { server, router, api })
     }
 }

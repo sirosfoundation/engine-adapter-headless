@@ -509,49 +509,62 @@ async fn present(
     State(api): State<Api>,
     Json(body): Json<Present>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let flow_id = format!("headless-{}", crate::store::uuid_v4());
-    let params = FlowStartParams {
-        wmp: Metadata::default(),
-        flow_type: "oid4vp".to_owned(),
-        flow_id: flow_id.clone(),
-        params: Some(
-            serde_json::value::RawValue::from_string(
-                json!({ "request_uri": body.request_uri }).to_string(),
-            )
-            .map_err(|e| internal(e.to_string()))?,
-        ),
-        timeout: None,
-    };
-    // WMP core §10.3: the flow type's capability must be negotiated on
-    // the session the start names — with no session resolvable, nothing
-    // counts as negotiated and the start fails closed. The internal
-    // session carries the negotiated `flows`; the flow's events land in
-    // the engine's outbox under the same session, where the events
-    // route reads them back.
-    let session = api.engine_session().await?;
-    let ctx = RequestContext {
-        principal: Some(
-            Principal::new(api.participant_id.clone(), "headless")
-                .in_mode(api.server.config.principal_mode),
-        ),
-        session: Some(session),
-        sender: api.participant_id.clone(),
-        ..RequestContext::default()
-    };
-    let result = api
-        .server
-        .runtime
-        .start_flow(&ctx, &params)
-        .await
-        .map_err(|e| {
-            internal(format!(
-                "the presentation flow refused to start (flow {flow_id}): {e}"
-            ))
-        })?;
-    Ok(Json(json!({
-        "flow_id": flow_id,
-        "started": serde_json::to_value(&result).unwrap_or(json!({})),
-    })))
+    Ok(Json(api.run_present(&body.request_uri).await?))
+}
+
+impl Api {
+    /// Start the engine's oid4vp flow against `request_uri` and present
+    /// autonomously — the match, the policy consent, the KB-JWT from the
+    /// WSCD, the vp_token to the verifier's direct_post endpoint. Shared by
+    /// the `/present` route and the auto-present responder.
+    pub(crate) async fn run_present(
+        &self,
+        request_uri: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        let flow_id = format!("headless-{}", crate::store::uuid_v4());
+        let params = FlowStartParams {
+            wmp: Metadata::default(),
+            flow_type: "oid4vp".to_owned(),
+            flow_id: flow_id.clone(),
+            params: Some(
+                serde_json::value::RawValue::from_string(
+                    json!({ "request_uri": request_uri }).to_string(),
+                )
+                .map_err(|e| internal(e.to_string()))?,
+            ),
+            timeout: None,
+        };
+        // WMP core §10.3: the flow type's capability must be negotiated on
+        // the session the start names — with no session resolvable, nothing
+        // counts as negotiated and the start fails closed. The internal
+        // session carries the negotiated `flows`; the flow's events land in
+        // the engine's outbox under the same session, where the events
+        // route reads them back.
+        let session = self.engine_session().await?;
+        let ctx = RequestContext {
+            principal: Some(
+                Principal::new(self.participant_id.clone(), "headless")
+                    .in_mode(self.server.config.principal_mode),
+            ),
+            session: Some(session),
+            sender: self.participant_id.clone(),
+            ..RequestContext::default()
+        };
+        let result = self
+            .server
+            .runtime
+            .start_flow(&ctx, &params)
+            .await
+            .map_err(|e| {
+                internal(format!(
+                    "the presentation flow refused to start (flow {flow_id}): {e}"
+                ))
+            })?;
+        Ok(json!({
+            "flow_id": flow_id,
+            "started": serde_json::to_value(&result).unwrap_or(json!({})),
+        }))
+    }
 }
 
 /// The flow's events from the engine's outbox (the same log the WMP

@@ -43,6 +43,27 @@ unheld key refuses every sign, and no ask is ever answered by a silent yes.
 | `HOLDER_PDP_TOKEN` | consent policy bearer | — |
 | `ENGINE_PDP_URL` | the engine's verifier-trust PDP | — |
 | `HOLDER_PARTICIPANT_ID` | the id the holder presents as | — |
+| `HOLDER_AUTO_PRESENT` | run the auto-present responder (truthy = on) | off |
+| `HOLDER_AUTO_PRESENT_SENDERS` | comma list of sender ids to answer (empty = any; set = fail-closed) | — |
+| `HOLDER_AUTO_PRESENT_POLL_SECS` | mailbox poll interval | `3` |
+
+## Agent-triggered present (the auto-present responder)
+
+With `HOLDER_AUTO_PRESENT` set, the holder becomes an M2M wallet an agent
+drives over a WMP group (e.g. a [`wmp-mcp`](https://github.com/sirosfoundation/wmp-mcp)
+group):
+
+1. The holder `/join`s the group (an invitation from the agent).
+2. The agent sends a presentation request into the group as a message — the
+   same `openid4vp://…?…request_uri=…` deep link a verifier's QR carries.
+3. The responder polls the group mailbox (`wmp.message.poll`), finds the
+   link, and drives the holder's own present path against its `request_uri`
+   — the match, the policy consent, the KB-JWT from the WSCD, the vp_token to
+   the verifier — with no human. It posts a short receipt back.
+
+It never answers its own echoes, and with `HOLDER_AUTO_PRESENT_SENDERS` set it
+answers only those senders (fail-closed). It is the headless counterpart of
+the browser wallet's receive-and-present behaviour.
 
 ## Build & run
 
