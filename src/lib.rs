@@ -29,6 +29,7 @@ pub mod admin_auth;
 pub mod api;
 pub mod host;
 pub mod policy;
+pub mod push;
 pub mod responder;
 pub mod store;
 pub mod wscd;
@@ -263,7 +264,7 @@ impl Holder {
         let host = Arc::new(HeadlessHost::with_amr(
             store.clone(),
             wscd.clone(),
-            policy,
+            policy.clone(),
             amr,
         ));
 
@@ -298,6 +299,7 @@ impl Holder {
             server: server.clone(),
             store: store.clone(),
             wscd,
+            policy,
             relay_url: config.relay_url.clone(),
             participant_id: config.participant_id.clone(),
             relay_token: (!config.relay_token.is_empty()).then(|| config.relay_token.clone()),
