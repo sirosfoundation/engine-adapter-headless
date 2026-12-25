@@ -22,15 +22,16 @@ use wmp_core::types::Metadata;
 use wmp_core::version::VERSION;
 
 use crate::admin_auth::{AdminAuth, AdminScope};
+use crate::policy::ConsentPolicy;
 use crate::store::{SealedStore, StoredRecord};
 use crate::wscd::Wscd;
 
 /// The handlers' refusal shape: a real status (a 200 text body is
 /// indistinguishable from success to an orchestrator driving this API),
 /// with the refusal's text.
-type ApiError = (axum::http::StatusCode, String);
+pub(crate) type ApiError = (axum::http::StatusCode, String);
 
-fn internal(text: String) -> ApiError {
+pub(crate) fn internal(text: String) -> ApiError {
     (axum::http::StatusCode::INTERNAL_SERVER_ERROR, text)
 }
 
@@ -41,6 +42,10 @@ pub struct Api {
     pub server: Arc<EngineServer>,
     pub store: Arc<SealedStore>,
     pub wscd: Arc<Wscd>,
+    /// The consent policy (go-trust `/v1/evaluate`), fail-closed: the
+    /// push path gates every wallet-initiated presentation through it, the
+    /// same policy the engine's consent ask rides for `/present`.
+    pub policy: Arc<ConsentPolicy>,
     /// The relay the WMP client joins (the invite's own backend wins):
     /// the full endpoint URL, as the invitation's relay field names its
     /// own (wmp-invitation 2.2) — no path is appended to either.
@@ -100,10 +105,12 @@ pub fn router(api: Api) -> Router {
             get(list_credentials)
                 .layer(read.clone())
                 .post(put_credential)
-                .layer(write),
+                .layer(write.clone()),
         )
         .route("/join", post(join).layer(join_auth))
-        .route("/present", post(present).layer(present_auth))
+        .route("/issue", post(issue).layer(write))
+        .route("/present", post(present).layer(present_auth.clone()))
+        .route("/present/push", post(present_push).layer(present_auth))
         .route("/flows/{flow_id}/events", get(flow_events).layer(read))
         .with_state(api)
 }
@@ -221,7 +228,7 @@ async fn put_credential(
 
 const MAX_JOIN_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn bad_request(text: String) -> ApiError {
+pub(crate) fn bad_request(text: String) -> ApiError {
     (axum::http::StatusCode::BAD_REQUEST, text)
 }
 
@@ -425,6 +432,15 @@ struct Present {
     request_uri: String,
 }
 
+/// The issuance surface's body: a credential offer to redeem. `credential_offer`
+/// is the `openid-credential-offer://…` deep link the issuer minted (the
+/// `credential_offer_url`), by value or by `credential_offer_uri` reference —
+/// the engine's `oid4vci` offer resolver accepts both.
+#[derive(Deserialize)]
+struct Issue {
+    credential_offer: String,
+}
+
 impl Api {
     /// The internal engine session, (re)created on demand. The create is
     /// the full contract path — version negotiation, capability
@@ -509,49 +525,260 @@ async fn present(
     State(api): State<Api>,
     Json(body): Json<Present>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let flow_id = format!("headless-{}", crate::store::uuid_v4());
-    let params = FlowStartParams {
-        wmp: Metadata::default(),
-        flow_type: "oid4vp".to_owned(),
-        flow_id: flow_id.clone(),
-        params: Some(
-            serde_json::value::RawValue::from_string(
-                json!({ "request_uri": body.request_uri }).to_string(),
-            )
-            .map_err(|e| internal(e.to_string()))?,
-        ),
-        timeout: None,
-    };
-    // WMP core §10.3: the flow type's capability must be negotiated on
-    // the session the start names — with no session resolvable, nothing
-    // counts as negotiated and the start fails closed. The internal
-    // session carries the negotiated `flows`; the flow's events land in
-    // the engine's outbox under the same session, where the events
-    // route reads them back.
-    let session = api.engine_session().await?;
-    let ctx = RequestContext {
-        principal: Some(
-            Principal::new(api.participant_id.clone(), "headless")
-                .in_mode(api.server.config.principal_mode),
-        ),
-        session: Some(session),
-        sender: api.participant_id.clone(),
-        ..RequestContext::default()
-    };
-    let result = api
-        .server
-        .runtime
-        .start_flow(&ctx, &params)
-        .await
-        .map_err(|e| {
-            internal(format!(
-                "the presentation flow refused to start (flow {flow_id}): {e}"
-            ))
-        })?;
-    Ok(Json(json!({
-        "flow_id": flow_id,
-        "started": serde_json::to_value(&result).unwrap_or(json!({})),
-    })))
+    Ok(Json(api.run_present(&body.request_uri).await?))
+}
+
+/// The push-presentation surface: a wallet-initiated presentation with NO
+/// verifier request object — the holder builds the VP from its stored
+/// credentials, binds it to (verifier audience, self-generated nonce), and
+/// delivers it over the WMP group (the NO BU3 2b assertion model).
+async fn present_push(
+    State(api): State<Api>,
+    Json(body): Json<crate::push::PushParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(api.run_push(body).await?))
+}
+
+/// The issuance surface: redeem a credential offer autonomously (the
+/// pre-authorized token exchange, the WSCD-bound proof, the issued credential
+/// into the sealed store) — the in-process `oid4vci` twin of `/present`.
+async fn issue(
+    State(api): State<Api>,
+    Json(body): Json<Issue>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(api.run_issue(&body.credential_offer).await?))
+}
+
+impl Api {
+    /// Start the engine's oid4vp flow against `request_uri` and present
+    /// autonomously — the match, the policy consent, the KB-JWT from the
+    /// WSCD, the vp_token to the verifier's direct_post endpoint. Shared by
+    /// the `/present` route and the auto-present responder.
+    pub(crate) async fn run_present(
+        &self,
+        request_uri: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        let flow_id = format!("headless-{}", crate::store::uuid_v4());
+        let params = FlowStartParams {
+            wmp: Metadata::default(),
+            flow_type: "oid4vp".to_owned(),
+            flow_id: flow_id.clone(),
+            params: Some(
+                serde_json::value::RawValue::from_string(
+                    json!({ "request_uri": request_uri }).to_string(),
+                )
+                .map_err(|e| internal(e.to_string()))?,
+            ),
+            timeout: None,
+        };
+        // WMP core §10.3: the flow type's capability must be negotiated on
+        // the session the start names — with no session resolvable, nothing
+        // counts as negotiated and the start fails closed. The internal
+        // session carries the negotiated `flows`; the flow's events land in
+        // the engine's outbox under the same session, where the events
+        // route reads them back.
+        let session = self.engine_session().await?;
+        let ctx = RequestContext {
+            principal: Some(
+                Principal::new(self.participant_id.clone(), "headless")
+                    .in_mode(self.server.config.principal_mode),
+            ),
+            session: Some(session),
+            sender: self.participant_id.clone(),
+            ..RequestContext::default()
+        };
+        let result = self
+            .server
+            .runtime
+            .start_flow(&ctx, &params)
+            .await
+            .map_err(|e| {
+                internal(format!(
+                    "the presentation flow refused to start (flow {flow_id}): {e}"
+                ))
+            })?;
+        Ok(json!({
+            "flow_id": flow_id,
+            "started": serde_json::to_value(&result).unwrap_or(json!({})),
+        }))
+    }
+
+    /// Start the engine's oid4vci flow against a credential offer and receive
+    /// autonomously — the pre-authorized token exchange, the WSCD-bound proof,
+    /// the issued credential into the sealed store. The in-process issuance
+    /// twin of [`Api::run_present`]: the offer is handed to the engine's
+    /// `oid4vci` offer resolver (`credential_offer` by value or
+    /// `credential_offer_uri` by reference), and the issuance binds `cnf` to a
+    /// freshly minted WSCD key. The issued credential is read from the flow's
+    /// completion event and persisted to the sealed store bound to that key, so
+    /// it is immediately usable by `/present/push`; the response carries the
+    /// `binding_kid` and the `stored` records.
+    pub(crate) async fn run_issue(
+        &self,
+        credential_offer: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        let flow_id = format!("headless-{}", crate::store::uuid_v4());
+        // Mint the WSCD key the issued credential binds `cnf` to, and name it to
+        // the flow as `reissuance_kid` — the proof's signing-key id the engine
+        // hands the host (`credential.rs` `SigningKeyParams.key_id`). The host's
+        // `request_signing_key` then resolves THIS held key instead of an empty
+        // kid ("the named key is not held"), and the credential is bound to it.
+        // `reissuance_kid` only names the proof key; it does NOT trigger a
+        // renewal (that is `refresh_token`).
+        let (binding_kid, _jwk) = self
+            .wscd
+            .generate_key(siros_wscd_manager::Algorithm::ES256)
+            .await
+            .map_err(|e| internal(e.to_string()))?;
+        let params = FlowStartParams {
+            wmp: Metadata::default(),
+            flow_type: "oid4vci".to_owned(),
+            flow_id: flow_id.clone(),
+            params: Some(
+                serde_json::value::RawValue::from_string(
+                    json!({
+                        "credential_offer": credential_offer,
+                        "reissuance_kid": binding_kid.clone(),
+                    })
+                    .to_string(),
+                )
+                .map_err(|e| internal(e.to_string()))?,
+            ),
+            timeout: None,
+        };
+        // The same negotiated internal session the present leg uses (§10.3):
+        // the oid4vci capability rides the `{flows:{}}` offer, and the flow's
+        // events land in the engine's outbox under this session.
+        let session = self.engine_session().await?;
+        let ctx = RequestContext {
+            principal: Some(
+                Principal::new(self.participant_id.clone(), "headless")
+                    .in_mode(self.server.config.principal_mode),
+            ),
+            session: Some(session),
+            sender: self.participant_id.clone(),
+            ..RequestContext::default()
+        };
+        self.server
+            .runtime
+            .start_flow(&ctx, &params)
+            .await
+            .map_err(|e| {
+                // Surface the engine's `data.reason` (the flow-error detail the
+                // generic RPC Display drops), so a failed issuance names its
+                // cause — the credential-endpoint status, a host-ask failure —
+                // in the response, not just "Flow error".
+                let rpc = e.to_rpc();
+                let reason = rpc
+                    .data
+                    .as_ref()
+                    .and_then(|d| serde_json::from_str::<serde_json::Value>(d.get()).ok())
+                    .and_then(|v| {
+                        v.get("reason")
+                            .and_then(|r| r.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| rpc.message.clone());
+                internal(format!(
+                    "the issuance flow failed (flow {flow_id}): {reason} (rpc {})",
+                    rpc.code
+                ))
+            })?;
+        // The issued credentials leave the flow as the `wmp.flow.complete`
+        // event — `FlowStartResult` carries none, and the headless holder has
+        // no store-on-completion host ask — so read them from the engine outbox
+        // and persist each. The flow ran in-process to completion before
+        // `start_flow` returned, so the event is already logged.
+        let session_id = self
+            .session_id
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| internal("no engine session after the issuance flow".to_owned()))?;
+        let logged = self
+            .server
+            .outbox
+            .replay(&session_id, 0)
+            .map_err(|_| internal("the event log cannot replay".to_owned()))?;
+        let completion = logged.iter().rev().find_map(|event| {
+            let value: serde_json::Value = serde_json::from_slice(&event.data).ok()?;
+            if value.get("method").and_then(serde_json::Value::as_str)
+                != Some("wmp.flow.complete")
+            {
+                return None;
+            }
+            if value
+                .pointer("/params/flow_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(flow_id.as_str())
+            {
+                return None;
+            }
+            value.pointer("/params/result/credentials").cloned()
+        });
+        let mut stored: Vec<serde_json::Value> = Vec::new();
+        if let Some(serde_json::Value::Array(entries)) = completion {
+            for entry in &entries {
+                let credential = match entry.get("credential").and_then(serde_json::Value::as_str)
+                {
+                    Some(c) if !c.is_empty() => c.to_owned(),
+                    _ => continue,
+                };
+                // The completion entry's `format` is often empty; the push
+                // flow and matcher expect `dc+sd-jwt` for an SD-JWT VC.
+                let format = match entry.get("format").and_then(serde_json::Value::as_str) {
+                    Some(f) if !f.is_empty() => f.to_owned(),
+                    _ => "dc+sd-jwt".to_owned(),
+                };
+                // The matcher filters on the `vct`; read it from the issued
+                // SD-JWT (the configuration id is not the vct). Fall back to the
+                // configuration id only if the credential cannot be parsed.
+                let credential_type = vct_of(&credential).unwrap_or_else(|| {
+                    entry
+                        .get("credential_configuration_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                let record = self
+                    .store
+                    .put(StoredRecord {
+                        id: String::new(),
+                        format,
+                        credential,
+                        credential_type: credential_type.clone(),
+                        display_name: None,
+                        binding_kid: binding_kid.clone(),
+                        stored_at: 0,
+                    })
+                    .map_err(|e| internal(e.to_string()))?;
+                stored.push(json!({ "id": record.id, "credential_type": credential_type }));
+            }
+        }
+        if stored.is_empty() {
+            return Err(internal(format!(
+                "the issuance flow completed but returned no credential to store (flow {flow_id})"
+            )));
+        }
+        Ok(json!({
+            "flow_id": flow_id,
+            "binding_kid": binding_kid,
+            "stored": stored,
+        }))
+    }
+}
+
+/// The `vct` of an issued SD-JWT (the matcher's filter key): the issuer JWT is
+/// the part before the first `~`; its payload's `vct` claim.
+fn vct_of(sd_jwt: &str) -> Option<String> {
+    let issuer_jwt = sd_jwt.split('~').next()?;
+    let payload = issuer_jwt.split('.').nth(1)?;
+    let bytes = siros_codec::base64url::decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("vct")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// The flow's events from the engine's outbox (the same log the WMP

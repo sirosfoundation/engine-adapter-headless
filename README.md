@@ -21,8 +21,8 @@ dependencies** pinned to one `siros-wallet-core` revision (see `Cargo.toml`).
 Two listeners, both configured from `HOLDER_*` env vars:
 
 - **Admin / presenter API** (`HOLDER_API_ADDR`, bearer-authed): `/status`,
-  `/keys/generate`, `/keys/sign`, `/store/credentials`, `/join`, `/present`,
-  `/flows/{id}/events`.
+  `/keys/generate`, `/keys/sign`, `/store/credentials`, `/join`, `/issue`,
+  `/present`, `/present/push`, `/flows/{id}/events`.
 - **WMP surface** (`HOLDER_LISTEN_ADDR`): the engine's peer endpoint.
 
 Everything fails closed: an unconfigured policy refuses every disclosure, an
@@ -43,6 +43,92 @@ unheld key refuses every sign, and no ask is ever answered by a silent yes.
 | `HOLDER_PDP_TOKEN` | consent policy bearer | — |
 | `ENGINE_PDP_URL` | the engine's verifier-trust PDP | — |
 | `HOLDER_PARTICIPANT_ID` | the id the holder presents as | — |
+| `HOLDER_AUTO_PRESENT` | run the auto-present responder (truthy = on) | off |
+| `HOLDER_AUTO_PRESENT_SENDERS` | comma list of sender ids to answer (empty = any; set = fail-closed) | — |
+| `HOLDER_AUTO_PRESENT_POLL_SECS` | mailbox poll interval | `3` |
+
+## Agent-triggered present (the auto-present responder)
+
+With `HOLDER_AUTO_PRESENT` set, the holder becomes an M2M wallet an agent
+drives over a WMP group (e.g. a [`wmp-mcp`](https://github.com/sirosfoundation/wmp-mcp)
+group):
+
+1. The holder `/join`s the group (an invitation from the agent).
+2. The agent sends a presentation request into the group as a message — the
+   same `openid4vp://…?…request_uri=…` deep link a verifier's QR carries.
+3. The responder polls the group mailbox (`wmp.message.poll`), finds the
+   link, and drives the holder's own present path against its `request_uri`
+   — the match, the policy consent, the KB-JWT from the WSCD, the vp_token to
+   the verifier — with no human. It posts a short receipt back.
+
+It never answers its own echoes, and with `HOLDER_AUTO_PRESENT_SENDERS` set it
+answers only those senders (fail-closed). It is the headless counterpart of
+the browser wallet's receive-and-present behaviour.
+
+## Issuance (`POST /issue`)
+
+Redeem a credential offer autonomously. The body carries `credential_offer` —
+the `openid-credential-offer://…` deep link the issuer minted (by value, or a
+`credential_offer_uri` reference) — and the holder runs the engine's `oid4vci`
+flow in-process: the pre-authorized token exchange, a WSCD-bound proof (`cnf`
+bound to a freshly minted WSCD key named to the flow as `reissuance_kid`), then
+it reads the issued credential from the flow's `wmp.flow.complete` event and
+persists it to the sealed store bound to that key. The response carries the
+`binding_kid` and the `stored` records; `/store/credentials` then lists them.
+Because `cnf` is bound to a WSCD key the holder holds, the credential is
+immediately usable by `/present/push`.
+
+```bash
+curl -s "$HOLDER_API_ADDR/issue" -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"credential_offer":"openid-credential-offer://?credential_offer=…"}'
+```
+
+## Push presentation (`POST /present/push`)
+
+`/present` answers a verifier's OpenID4VP request (`request_uri`). `/present/push`
+is the opposite direction the NO BU3 scenario 2b M2M flow asks for (Annex 3's
+*assertion model*): a **wallet-initiated** presentation with **no verifier
+request object**. The holder self-generates the nonce, key-binds its stored
+credentials to `(verifier audience, nonce)`, and delivers the `vp_token` over
+the joined WMP group — the verifier accepts it under its `caller_nonce` /
+CS-15 §5.6 assertion model.
+
+Two transports. **Path A (Annex 3, synchronous direct)** — POST straight to the
+verifier's `/verification/push` over TLS and get the sealed receipt back in the
+response:
+
+```sh
+curl -s "$HOLDER_API_ADDR/present/push" -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"verifier":"x509_san_dns:verifier.example.test",
+       "verifier_url":"https://verifier.example.test/verification/push"}'
+```
+
+**Path B (WMP group)** — deliver over the joined group to named recipients:
+
+```sh
+curl -s "$HOLDER_API_ADDR/present/push" -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"verifier":"x509_san_dns:verifier.example.test","to":["<verifier WMP id>"]}'
+```
+
+Request body: `verifier` (required — the presentation audience); `verifier_url`
+(Path A — the verifier's `/verification/push` URL; when set, the holder POSTs
+there and returns the sealed receipt, no group needed); `to` (Path B — the WMP
+recipients; §5.1 requires each to name a session participant, and an empty list
+is refused); `nonce` (optional — self-generated when absent); `dcql_query`
+(optional — defaults to every SD-JWT credential in the store, each under a query
+id derived from its type). The pushed assertion is `{ type: "oid4vp.push",
+audience, nonce, dcql_query, vp_token }`, content-type
+`application/oid4vp-push+json` — posted directly (Path A) or carried in a
+`wmp.message.deliver` to `to` (Path B).
+
+Fail-closed: the consent policy gates the push **before any signing**; a DCQL
+query no stored credential satisfies refuses the whole push; a signing failure
+is a refusal, never an unbound presentation. SD-JWT only for now (mdoc push
+needs a per-request DeviceAuth — not yet supported, in parity with the
+verifier's responder). The holder must have `/join`ed a group first.
 
 ## Build & run
 

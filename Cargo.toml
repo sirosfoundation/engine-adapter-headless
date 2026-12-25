@@ -37,14 +37,14 @@ serde_json = "1"
 async-trait = "0.1"
 jose-rs = { version = "0.13.1", default-features = false }
 thiserror = "2"
+# SHA-256 for the push KB-JWT's sd_hash — the exact digest the verifier
+# recomputes from the received presentation (siros-verifier-core src/sdjwt.rs).
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
-# The verifier's own digest crate (siros-verifier-core src/sdjwt.rs hashes
-# with sha2): the presenter tests compute the KB's expected
-# `transaction_data_hashes` by the verifier's implementation, not the
-# wallet's, so the composition is checked across the two sides.
-sha2 = "0.11"
 # The verifier's own base64 alphabet (siros-verifier-core src/sdjwt.rs:
-# base64url without padding), for the same reason as sha2.
+# base64url without padding): the presenter tests compute the KB's expected
+# values by the verifier's implementation, not the wallet's, so the
+# composition is checked across the two sides. (sha2 is a normal dependency.)
 base64 = "0.23"
