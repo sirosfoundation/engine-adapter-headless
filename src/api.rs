@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use engine_adapter_server::EngineServer;
 use wmp_core::context::RequestContext;
@@ -1026,6 +1027,37 @@ pub(crate) struct OutgoingMessage<'a> {
 /// or the same session. The `/wmp/poll` surface drops these (an agent wants
 /// the other members' messages, not its own sends back), the same guard the
 /// auto-present responder applies before acting.
+/// The JSON Canonicalization Scheme (RFC 8785) form of a JSON value. This build
+/// has no `serde_json/preserve_order`, so `serde_json` sorts object keys and
+/// emits compact, minimally escaped UTF-8 — which matches RFC 8785 for the
+/// string and integer content the holder signs and hashes (ciphertext,
+/// plaintext_hash, to, content_type, body, salt). A non-integer number in a
+/// message body would need full ECMAScript number formatting; a follow-up if
+/// such bodies appear.
+fn jcs(value: &serde_json::Value) -> Result<Vec<u8>, ApiError> {
+    serde_json::to_vec(value).map_err(|e| internal(format!("jcs: {e}")))
+}
+
+/// The RFC 7638 JWK thumbprint (SHA-256, base64url) of an EC public JWK. Used as
+/// the content signature header's `kid`, so a peer can bind the signature to the
+/// `jwk` identity assertion that travels with the message.
+fn jwk_thumbprint(jwk: &serde_json::Value) -> Result<String, ApiError> {
+    let member = |name: &str| {
+        jwk.get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| internal(format!("the signer jwk has no {name}")))
+    };
+    // RFC 7638 §3.2: the required EC members only, in lexicographic order.
+    let canonical = json!({
+        "crv": member("crv")?,
+        "kty": member("kty")?,
+        "x": member("x")?,
+        "y": member("y")?,
+    });
+    let bytes = jcs(&canonical)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes)))
+}
+
 pub(crate) fn is_own_echo(
     message: &serde_json::Value,
     participant_id: &str,
@@ -1111,49 +1143,81 @@ async fn wmp_send(
                 )
             })?,
         };
-        let content = json!({
-            "to": to_owned,
-            "content_type": content_type,
-            "body": { "text": body.text },
-        });
-        let plaintext = serde_json::to_vec(&content)
-            .map_err(|e| internal(format!("the sealed content does not serialize: {e}")))?;
+        // The §4 plaintext object: recipients, the inner content type and the
+        // body, JCS-canonicalized (RFC 8785). An optional random salt backs the
+        // plaintext_hash commitment so the hash cannot reveal a small plaintext.
+        let commit_hash = matches!(
+            std::env::var("HOLDER_MLS_PLAINTEXT_HASH")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut plain = serde_json::Map::new();
+        plain.insert("to".to_owned(), json!(to_owned));
+        plain.insert("content_type".to_owned(), json!(content_type));
+        plain.insert("body".to_owned(), json!({ "text": body.text }));
+        if commit_hash {
+            let mut salt = [0u8; 16];
+            getrandom::fill(&mut salt).map_err(|e| internal(format!("salt: {e}")))?;
+            plain.insert("salt".to_owned(), json!(b64url.encode(salt)));
+        }
+        let plaintext = jcs(&serde_json::Value::Object(plain))?;
         let (ciphertext, epoch) = api
             .mls
             .encrypt(&group_id, &plaintext)
             .map_err(|e| internal(format!("mls encrypt: {e}")))?;
-        // Sign the sealed content with the holder's WSCD key (spec §4's content
-        // signature): integrity + a key identity assertion, without x509 yet.
-        let (signature, signer_jwk) = api.sign_sealed(&ciphertext, epoch, &group_id).await?;
-        let mut params = serde_json::Map::new();
-        // Mirror the plaintext deliver shape the relay accepts (minimal `wmp` +
-        // `content_type` + `body`); the §4 sealed payload rides inside `body`,
-        // so the relay carries only ciphertext and never sees the content.
-        params.insert(
-            "wmp".to_owned(),
-            json!({
-                "version": VERSION,
-                "sender": api.participant_id,
-                "session_id": session_id,
-            }),
+        // The §4 content object the signature covers and a peer reads from
+        // `params`: {ciphertext[, plaintext_hash]}.
+        let mut content = serde_json::Map::new();
+        content.insert("ciphertext".to_owned(), json!(ciphertext));
+        if commit_hash {
+            content.insert(
+                "plaintext_hash".to_owned(),
+                json!({
+                    "algorithm": "sha-256",
+                    "value": b64url.encode(Sha256::digest(&plaintext)),
+                }),
+            );
+        }
+        let content = serde_json::Value::Object(content);
+        // WMP Core §5.4 content signature over the content object (not sealed to
+        // the group; integrity + a key identity assertion). x5c identity later.
+        let (signature, signer_jwk, _kid) = api.sign_content(&content).await?;
+        // The delivered envelope. A spec peer reads `ciphertext`/`plaintext_hash`
+        // at the params top level and the metadata (encrypted, epoch, signature,
+        // identity_assertions) under `params.wmp`. Our relay routes on
+        // `body.text`, so the ciphertext also rides there — a spec peer ignores
+        // `body`, our relay ignores the top-level members.
+        let mut wmp = serde_json::Map::new();
+        wmp.insert("version".to_owned(), json!(VERSION));
+        wmp.insert("sender".to_owned(), json!(api.participant_id));
+        wmp.insert("session_id".to_owned(), json!(session_id));
+        wmp.insert("encrypted".to_owned(), json!(true));
+        wmp.insert("epoch".to_owned(), json!(epoch));
+        wmp.insert("signature".to_owned(), json!(signature));
+        wmp.insert(
+            "identity_assertions".to_owned(),
+            json!([{ "type": "jwk", "jwk": signer_jwk }]),
         );
+        let mut params = serde_json::Map::new();
+        params.insert("wmp".to_owned(), serde_json::Value::Object(wmp));
         params.insert("to".to_owned(), json!(to));
         params.insert(
             "content_type".to_owned(),
             json!("application/wmp-mls+json"),
         );
+        if let serde_json::Value::Object(ref map) = content {
+            for (key, value) in map {
+                params.insert(key.clone(), value.clone());
+            }
+        }
         let mut sealed_body = serde_json::Map::new();
-        // `text` carries the ciphertext so the relay (which routes on body.text)
-        // transports it opaquely — the operator sees only this blob.
         sealed_body.insert("text".to_owned(), json!(ciphertext));
         sealed_body.insert("encrypted".to_owned(), json!(true));
-        sealed_body.insert("epoch".to_owned(), json!(epoch));
         sealed_body.insert("mls_group_id".to_owned(), json!(group_id));
-        sealed_body.insert("signature".to_owned(), json!(signature));
-        sealed_body.insert(
-            "identity_assertions".to_owned(),
-            json!([{ "type": "jwk", "jwk": signer_jwk }]),
-        );
         if let Some(id) = body.in_reply_to.as_deref() {
             sealed_body.insert("in_reply_to".to_owned(), json!(id));
         }
@@ -1188,10 +1252,13 @@ async fn wmp_poll(State(api): State<Api>) -> Result<Json<serde_json::Value>, Api
         .wmp_poll_on(&client, &backend, &session_id)
         .await
         .map_err(internal)?;
+    // The holder's bound MLS group, so a sealed message that names no group
+    // (a spec peer's) still decrypts against the session's group.
+    let default_group = api.mls_group.lock().await.clone();
     let messages: Vec<serde_json::Value> = messages
         .into_iter()
         .filter(|message| !is_own_echo(message, &api.participant_id, &session_id))
-        .map(|message| api.open_if_sealed(message))
+        .map(|message| api.open_if_sealed(message, default_group.as_deref()))
         .collect();
     Ok(Json(json!({ "messages": messages })))
 }
@@ -1216,36 +1283,49 @@ impl Api {
     /// WSCD key: a compact ES256 JWS over `{ciphertext, epoch, mls_group_id}`
     /// (keys sorted via `BTreeMap`), plus the signer's public JWK. Verifiable
     /// with the JWK; a one-line swap to `x5c` once the holder has a cert.
-    async fn sign_sealed(
+    /// The WMP Core §5.4 content signature: a detached JWS (RFC 7515 App. F)
+    /// with an unencoded payload (RFC 7797) over the JCS (RFC 8785) form of the
+    /// content object `{ciphertext[, plaintext_hash]}`. Header is
+    /// `{alg, b64:false, crit:["b64"], kid}`; the signing input is
+    /// `b64url(header) + "." + JCS(content)` (the canonical content appended
+    /// unencoded); the value is `b64url(header)..b64url(sig)` with the ECDSA
+    /// signature in fixed-width R‖S (the WSCD returns raw ES256, which is that
+    /// form). This is the shape go-wmp and wmp-js produce and verify. Returns
+    /// the signature, the signer's public JWK, and the JWK thumbprint used as
+    /// `kid`; x509 `x5c` identity is a later PKI step, `kid` names the key now.
+    async fn sign_content(
         &self,
-        ciphertext: &str,
-        epoch: i64,
-        group_id: &str,
-    ) -> Result<(String, serde_json::Value), ApiError> {
-        let kid = self.mls_signer().await?;
-        let mut content: std::collections::BTreeMap<String, serde_json::Value> =
-            std::collections::BTreeMap::new();
-        content.insert("ciphertext".to_owned(), json!(ciphertext));
-        content.insert("epoch".to_owned(), json!(epoch));
-        content.insert("mls_group_id".to_owned(), json!(group_id));
-        let payload =
-            serde_json::to_vec(&content).map_err(|e| internal(format!("sign payload: {e}")))?;
-        let header = serde_json::to_vec(&json!({ "alg": "ES256", "kid": kid }))
-            .map_err(|e| internal(format!("sign header: {e}")))?;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let signing_input = format!("{}.{}", b64.encode(&header), b64.encode(&payload));
-        let signature = self
-            .wscd
-            .sign(&kid, signing_input.as_bytes())
-            .await
-            .map_err(|e| internal(format!("mls sign: {e}")))?;
-        let jws = format!("{signing_input}.{}", b64.encode(&signature));
+        content: &serde_json::Value,
+    ) -> Result<(String, serde_json::Value, String), ApiError> {
+        let key_kid = self.mls_signer().await?;
         let jwk = self
             .wscd
-            .public_jwk(&kid)
+            .public_jwk(&key_kid)
             .await
             .map_err(|e| internal(format!("mls signer jwk: {e}")))?;
-        Ok((jws, jwk))
+        let thumbprint = jwk_thumbprint(&jwk)?;
+        let header = json!({
+            "alg": "ES256",
+            "b64": false,
+            "crit": ["b64"],
+            "kid": thumbprint,
+        });
+        let header_bytes =
+            serde_json::to_vec(&header).map_err(|e| internal(format!("sign header: {e}")))?;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let protected = b64.encode(&header_bytes);
+        let canonical = jcs(content)?;
+        let mut signing_input = Vec::with_capacity(protected.len() + 1 + canonical.len());
+        signing_input.extend_from_slice(protected.as_bytes());
+        signing_input.push(b'.');
+        signing_input.extend_from_slice(&canonical);
+        let signature = self
+            .wscd
+            .sign(&key_kid, &signing_input)
+            .await
+            .map_err(|e| internal(format!("mls sign: {e}")))?;
+        let value = format!("{protected}..{}", b64.encode(&signature));
+        Ok((value, jwk, thumbprint))
     }
 
     /// Deliver an MLS-sealed message (spec §4): the caller built the params
@@ -1475,21 +1555,48 @@ impl Api {
     /// `ciphertext` with the named group and attach the recovered content under
     /// `params.decrypted` (+ `decrypted_epoch`); a failure attaches
     /// `params.decrypt_error`. A plaintext message passes through unchanged.
-    pub(crate) fn open_if_sealed(&self, mut message: serde_json::Value) -> serde_json::Value {
-        let body = message.get("params").and_then(|p| p.get("body"));
-        let encrypted = body
-            .and_then(|b| b.get("encrypted"))
+    pub(crate) fn open_if_sealed(
+        &self,
+        mut message: serde_json::Value,
+        default_group: Option<&str>,
+    ) -> serde_json::Value {
+        let params = message.get("params");
+        let body = params.and_then(|p| p.get("body"));
+        // `encrypted` lives under `params.wmp` (spec envelope) or `body` (our
+        // relay-routed shape).
+        let encrypted = params
+            .and_then(|p| p.get("wmp"))
+            .and_then(|w| w.get("encrypted"))
             .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                body.and_then(|b| b.get("encrypted"))
+                    .and_then(serde_json::Value::as_bool)
+            })
             .unwrap_or(false);
+        // The ciphertext is a `params` top-level member (spec) or `body.text`
+        // (ours, so our relay can route it).
+        let ciphertext = params
+            .and_then(|p| p.get("ciphertext"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                body.and_then(|b| b.get("text"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned);
+        // The MLS group: our `body.mls_group_id` hint, else the holder's bound
+        // group (a spec peer's message names no group — it is the session's).
         let group_id = body
             .and_then(|b| b.get("mls_group_id"))
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let ciphertext = body
-            .and_then(|b| b.get("text"))
+            .map(str::to_owned)
+            .or_else(|| default_group.map(str::to_owned));
+        // The optional plaintext_hash commitment (spec top-level), to verify.
+        let plaintext_hash = params
+            .and_then(|p| p.get("plaintext_hash"))
+            .and_then(|h| h.get("value"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        // Clone the message id while the immutable borrow of `body` is still
+        // Clone the message id while the immutable borrow of `params` is still
         // live, so the mutable borrows below do not conflict.
         let message_id = message
             .get("wmp_message_id")
@@ -1516,10 +1623,15 @@ impl Api {
         let (Some(group_id), Some(ciphertext)) = (group_id, ciphertext) else {
             return message;
         };
+        let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let outcome = match self.mls.decrypt(&group_id, &ciphertext) {
             Ok((plaintext, epoch)) => {
+                // Verify the plaintext_hash commitment when the sender made one.
+                let hash_ok = plaintext_hash
+                    .as_deref()
+                    .map(|want| b64url.encode(Sha256::digest(&plaintext)) == want);
                 match serde_json::from_slice::<serde_json::Value>(&plaintext) {
-                    Ok(content) => Ok((content, epoch)),
+                    Ok(content) => Ok((content, epoch, hash_ok)),
                     Err(e) => Err(format!("the decrypted content is not JSON: {e}")),
                 }
             }
@@ -1527,7 +1639,7 @@ impl Api {
         };
         if let Some(params) = message.get_mut("params").and_then(|p| p.as_object_mut()) {
             match outcome {
-                Ok((content, epoch)) => {
+                Ok((content, epoch, hash_ok)) => {
                     // Cache the plaintext so later polls of the same message
                     // return it instead of failing the second decrypt.
                     if let Some(id) = message_id {
@@ -1537,6 +1649,9 @@ impl Api {
                     }
                     params.insert("decrypted".to_owned(), content);
                     params.insert("decrypted_epoch".to_owned(), json!(epoch));
+                    if let Some(ok) = hash_ok {
+                        params.insert("plaintext_hash_ok".to_owned(), json!(ok));
+                    }
                 }
                 Err(detail) => {
                     params.insert("decrypt_error".to_owned(), json!(detail));
@@ -1682,7 +1797,7 @@ async fn mls_group_commit(
 
 #[cfg(test)]
 mod tests {
-    use super::is_own_echo;
+    use super::{is_own_echo, jcs, jwk_thumbprint};
     use serde_json::json;
 
     fn message(sender: &str, session: &str) -> serde_json::Value {
@@ -1708,5 +1823,47 @@ mod tests {
         // A message with no `params.wmp` is not treated as our echo: a joined
         // holder's participant id and session id are never empty.
         assert!(!is_own_echo(&json!({}), "me", "my-sess"));
+    }
+
+    #[test]
+    fn jcs_matches_go_wmp_for_the_sealed_plaintext() {
+        // The exact bytes go-wmp's jcs.Marshal produces for the same input
+        // (verified by running go-wmp/pkg/wmp/jcs): sorted keys, compact. Our
+        // sealed plaintext must be byte-identical for cross-implementation
+        // decryption and plaintext_hash to agree.
+        let plain = json!({
+            "to": ["ses-da79ea156a0d145550cd7e5363d45fbd"],
+            "content_type": "text/plain",
+            "body": { "text": "auto-dist works" },
+        });
+        let expected = r#"{"body":{"text":"auto-dist works"},"content_type":"text/plain","to":["ses-da79ea156a0d145550cd7e5363d45fbd"]}"#;
+        assert_eq!(jcs(&plain).expect("jcs"), expected.as_bytes());
+    }
+
+    #[test]
+    fn jcs_sorts_the_signed_content_object() {
+        // The content object a peer signs/verifies: {ciphertext[, plaintext_hash]}.
+        let content = json!({
+            "ciphertext": "AAEAAh...",
+            "plaintext_hash": { "algorithm": "sha-256", "value": "DIGEST" },
+        });
+        let expected =
+            r#"{"ciphertext":"AAEAAh...","plaintext_hash":{"algorithm":"sha-256","value":"DIGEST"}}"#;
+        assert_eq!(jcs(&content).expect("jcs"), expected.as_bytes());
+    }
+
+    #[test]
+    fn jwk_thumbprint_uses_only_required_members() {
+        // RFC 7638: the thumbprint is over crv,kty,x,y only — extra members
+        // (and member order in the input) must not change it.
+        let bare = json!({ "kty": "EC", "crv": "P-256", "x": "AAAA", "y": "BBBB" });
+        let noisy = json!({
+            "use": "sig", "kid": "ignore-me", "y": "BBBB",
+            "x": "AAAA", "crv": "P-256", "kty": "EC", "alg": "ES256",
+        });
+        assert_eq!(
+            jwk_thumbprint(&bare).expect("bare"),
+            jwk_thumbprint(&noisy).expect("noisy")
+        );
     }
 }

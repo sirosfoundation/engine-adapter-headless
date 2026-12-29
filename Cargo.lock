@@ -848,6 +848,7 @@ dependencies = [
  "engine-adapter-server",
  "engine-core",
  "engine-ports",
+ "getrandom 0.3.4",
  "jose-rs",
  "reqwest",
  "serde",
