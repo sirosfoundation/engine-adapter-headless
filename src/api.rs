@@ -9,6 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -16,10 +17,12 @@ use engine_adapter_server::EngineServer;
 use wmp_core::context::RequestContext;
 use wmp_core::invitation::parse_invitation_uri;
 use wmp_core::methods::{FlowStartParams, SessionCreateParams};
+use wmp_core::mls::MlsProvider as _;
 use wmp_core::principal::Principal;
 use wmp_core::session::{Session, SessionStore};
 use wmp_core::types::Metadata;
 use wmp_core::version::VERSION;
+use wmp_mls::OpenMlsProvider;
 
 use crate::admin_auth::{AdminAuth, AdminScope};
 use crate::policy::ConsentPolicy;
@@ -52,6 +55,28 @@ pub struct Api {
     pub relay_url: String,
     /// The participant id this holder presents as (ebcore:iso6523:…).
     pub participant_id: String,
+    /// The holder's own MLS provider (OpenMLS, wmp-mls spec §4): one
+    /// provider = one keystore, holding every group this holder belongs to.
+    /// The `/mls/*` routes drive it, and `/wmp/send`/`/wmp/poll` use it to
+    /// seal/open message content so the relay carries only ciphertext.
+    pub mls: Arc<OpenMlsProvider>,
+    /// The holder's active MLS group id, bound by the last `/mls/group/create`
+    /// or `/mls/group/join`. `/wmp/send` with `"mls": {}` (no explicit
+    /// `group_id`) seals to this group, so a conversation need only form the
+    /// group once.
+    pub mls_group: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// The WSCD key id the holder signs sealed content with (spec §4's
+    /// content signature), minted lazily on the first sealed send and reused.
+    /// A key-based (JWK) identity assertion for now; swap to `x5c` once the
+    /// holder is provisioned with an x509 credential — the surrounding code
+    /// does not change.
+    pub mls_sign_kid: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Plaintext of sealed messages already opened once, keyed by
+    /// `wmp_message_id`. MLS drops a message's decryption key after the first
+    /// open (forward secrecy), so a re-poll of the same message can no longer
+    /// decrypt it; this cache lets the reader return the earlier plaintext
+    /// instead of surfacing a spurious decrypt error.
+    pub mls_plaintext: Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     /// The relay's engine bearer, when its /wmp requires one.
     pub relay_token: Option<String>,
     /// The join's result, surfaced by /status.
@@ -92,6 +117,10 @@ pub fn router(api: Api) -> Router {
         axum::middleware::from_fn_with_state((api.auth.clone(), AdminScope::Join), authorize);
     let present_auth =
         axum::middleware::from_fn_with_state((api.auth.clone(), AdminScope::Present), authorize);
+    let send_auth =
+        axum::middleware::from_fn_with_state((api.auth.clone(), AdminScope::Send), authorize);
+    let recv_auth =
+        axum::middleware::from_fn_with_state((api.auth.clone(), AdminScope::Recv), authorize);
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/status", get(status).layer(read.clone()))
@@ -108,10 +137,17 @@ pub fn router(api: Api) -> Router {
                 .layer(write.clone()),
         )
         .route("/join", post(join).layer(join_auth))
-        .route("/issue", post(issue).layer(write))
+        .route("/issue", post(issue).layer(write.clone()))
         .route("/present", post(present).layer(present_auth.clone()))
         .route("/present/push", post(present_push).layer(present_auth))
         .route("/flows/{flow_id}/events", get(flow_events).layer(read))
+        .route("/wmp/send", post(wmp_send).layer(send_auth))
+        .route("/wmp/poll", get(wmp_poll).layer(recv_auth))
+        .route("/mls/keypackage", post(mls_keypackage).layer(write.clone()))
+        .route("/mls/group/create", post(mls_group_create).layer(write.clone()))
+        .route("/mls/group/add", post(mls_group_add).layer(write.clone()))
+        .route("/mls/group/join", post(mls_group_join).layer(write.clone()))
+        .route("/mls/group/commit", post(mls_group_commit).layer(write))
         .with_state(api)
 }
 
@@ -415,8 +451,13 @@ async fn join(
     if !status.is_success() {
         return Err(internal(format!("the join answered {status}: {body}")));
     }
+    // The group the holder joined is addressed on the relay by the invite's
+    // session id (the creator's/group session), NOT the holder's own member
+    // session. Every delivery into the group must target it as `to`, so it is
+    // captured here from the invitation and surfaced in the joined state.
     let answer = json!({
         "backend": backend.url.as_str(),
+        "group_id": invitation.session_id,
         "session": body.get("result").cloned().unwrap_or(body.clone()),
     });
     *api.joined.lock().await = Some(answer.clone());
@@ -823,4 +864,625 @@ async fn flow_events(
         "session_id": session_id,
         "events": events,
     })))
+}
+
+impl Api {
+    /// The joined group's relay backend URL, the holder's own member session
+    /// id, and the group session id (the `to` for deliveries) — or a refusal
+    /// if the holder has not joined a group yet. The `/wmp/send` and
+    /// `/wmp/poll` surfaces and the auto-present responder all resolve the
+    /// live group here — the `/join` result, shaped `{ backend, group_id,
+    /// session.wmp.session_id }`.
+    pub(crate) async fn wmp_group(&self) -> Result<(String, String, String), ApiError> {
+        let joined = { self.joined.lock().await.clone() };
+        let joined = joined.ok_or_else(|| {
+            bad_request("the holder has not joined a group (POST /join first)".to_owned())
+        })?;
+        let backend = joined
+            .get("backend")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| internal("the joined state carries no backend url".to_owned()))?
+            .to_owned();
+        let session_id = joined
+            .get("session")
+            .and_then(|s| s.get("wmp"))
+            .and_then(|w| w.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| internal("the joined session carries no session_id".to_owned()))?
+            .to_owned();
+        let group_id = joined
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| internal("the joined state carries no group id".to_owned()))?
+            .to_owned();
+        Ok((backend, session_id, group_id))
+    }
+
+    /// A rustls client for the relay's WMP calls. The relay origin was
+    /// validated at join; this reuses it by URL (DNS resolves normally). The
+    /// `/wmp/*` routes build a short-lived one per request; the responder
+    /// keeps one for its poll loop.
+    pub(crate) fn wmp_client() -> Result<reqwest::Client, ApiError> {
+        reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| internal(format!("the WMP client does not build: {e}")))
+    }
+
+    /// Poll the joined group's mailbox (`wmp.message.poll`) on an explicit
+    /// client, returning the raw messages (no echo filtering). Shared by the
+    /// auto-present responder's loop and the `/wmp/poll` route.
+    pub(crate) async fn wmp_poll_on(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        session_id: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut request = client.post(backend).json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "wmp.message.poll",
+            "params": {
+                "wmp": {
+                    "version": VERSION,
+                    "sender": self.participant_id,
+                    "session_id": session_id,
+                }
+            },
+        }));
+        if let Some(token) = &self.relay_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|e| format!("poll send: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("poll answered {}", response.status()));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| format!("poll answer unreadable: {e}"))?;
+        Ok(body
+            .get("result")
+            .and_then(|r| r.get("messages"))
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Deliver a message into the joined group (`wmp.message.deliver`, a
+    /// notification the relay fans to every member) on an explicit client.
+    /// Shared by the responder's receipt and the `/wmp/send` route.
+    pub(crate) async fn wmp_deliver_on(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        session_id: &str,
+        message: &OutgoingMessage<'_>,
+    ) -> Result<(), String> {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "wmp".to_owned(),
+            json!({
+                "version": VERSION,
+                "sender": self.participant_id,
+                "session_id": session_id,
+            }),
+        );
+        // The group is addressed by `to` (the group session id); without it
+        // the relay does not route a member's message into the group log.
+        params.insert("to".to_owned(), json!(message.to));
+        params.insert("content_type".to_owned(), json!(message.content_type));
+        params.insert("body".to_owned(), json!({ "text": message.text }));
+        if let Some(id) = message.in_reply_to {
+            params.insert("in_reply_to".to_owned(), json!(id));
+        }
+        let mut request = client.post(backend).json(&json!({
+            "jsonrpc": "2.0",
+            "method": "wmp.message.deliver",
+            "params": serde_json::Value::Object(params),
+        }));
+        if let Some(token) = &self.relay_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("deliver send: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("deliver answered {}", response.status()));
+        }
+        Ok(())
+    }
+}
+
+/// An outgoing group message for [`Api::wmp_deliver_on`] — its recipients,
+/// the id it replies to (if any), its content type and text. Grouped so the
+/// deliver call stays within one message's worth of arguments.
+pub(crate) struct OutgoingMessage<'a> {
+    /// Recipients (session ids); the group session id for a broadcast.
+    pub to: &'a [&'a str],
+    /// The `wmp_message_id` this replies to, when it is one.
+    pub in_reply_to: Option<&'a str>,
+    /// The content type.
+    pub content_type: &'a str,
+    /// The message text.
+    pub text: &'a str,
+}
+
+/// Whether a polled message is the holder's own echo — the same participant,
+/// or the same session. The `/wmp/poll` surface drops these (an agent wants
+/// the other members' messages, not its own sends back), the same guard the
+/// auto-present responder applies before acting.
+pub(crate) fn is_own_echo(
+    message: &serde_json::Value,
+    participant_id: &str,
+    session_id: &str,
+) -> bool {
+    let wmp = message.get("params").and_then(|p| p.get("wmp"));
+    let sender = wmp
+        .and_then(|w| w.get("sender"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let msg_session = wmp
+        .and_then(|w| w.get("session_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    sender == participant_id || msg_session == session_id
+}
+
+/// The `/wmp/send` body: a message to deliver into the joined group.
+#[derive(Deserialize)]
+struct WmpSend {
+    /// The message text.
+    text: String,
+    /// The `wmp_message_id` this is a reply to, when it is one.
+    #[serde(default)]
+    in_reply_to: Option<String>,
+    /// The content type (default `text/plain`).
+    #[serde(default)]
+    content_type: Option<String>,
+    /// The recipients (session ids). Omitted → the whole group (the group
+    /// session id). Supply named member sessions for a private message.
+    #[serde(default)]
+    to: Option<Vec<String>>,
+    /// When present, seal the content to this MLS group (spec §4): the
+    /// `{to, content_type, body}` is encrypted and only the ciphertext travels,
+    /// so the relay operator cannot read it. The MLS group must already be
+    /// formed (via `/mls/group/*`); this is its base64url group id.
+    #[serde(default)]
+    mls: Option<WmpSendMls>,
+}
+
+/// The `mls` field of [`WmpSend`]: seal the content to an MLS group.
+#[derive(Deserialize)]
+struct WmpSendMls {
+    /// The MLS group id (from `/mls/group/create` or `/mls/group/join`).
+    /// Omitted → the holder's active bound group (the last create/join).
+    #[serde(default)]
+    group_id: Option<String>,
+}
+
+/// `POST /wmp/send` — deliver a message from the holder into the joined WMP
+/// group, to every member, over the relay. The content is plaintext on this
+/// path: the relay RPC (`wmp.message.deliver`) does not ride the engine's MLS
+/// transport, so even with the `mls` feature on, MLS group encryption applies
+/// to the `wmp.mls.*` surface between MLS members, not to this relay hop. An
+/// external agent drives the holder's half of a group conversation through
+/// here. With no `to`, it broadcasts to the group (the invite's group session
+/// id).
+async fn wmp_send(
+    State(api): State<Api>,
+    Json(body): Json<WmpSend>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (backend, session_id, group_id) = api.wmp_group().await?;
+    let client = Api::wmp_client()?;
+    let content_type = body.content_type.as_deref().unwrap_or("text/plain");
+    // Default recipient: the group itself. An explicit `to` names members.
+    let to_owned: Vec<String> = match body.to {
+        Some(ref recipients) if !recipients.is_empty() => recipients.clone(),
+        _ => vec![group_id],
+    };
+    let to: Vec<&str> = to_owned.iter().map(String::as_str).collect();
+    // Sealed mode (spec §4): the `{to, content_type, body}` is encrypted to the
+    // MLS group; only the ciphertext + routing metadata leave, so the relay
+    // operator cannot read the content. The recipients live inside the cipher.
+    if let Some(mls) = body.mls.as_ref() {
+        // The group to seal to: the explicit id, else the active bound group.
+        let group_id = match mls.group_id.clone() {
+            Some(id) => id,
+            None => api.mls_group.lock().await.clone().ok_or_else(|| {
+                internal(
+                    "no MLS group bound (POST /mls/group/create or /mls/group/join, \
+                     or pass mls.group_id)"
+                        .to_owned(),
+                )
+            })?,
+        };
+        let content = json!({
+            "to": to_owned,
+            "content_type": content_type,
+            "body": { "text": body.text },
+        });
+        let plaintext = serde_json::to_vec(&content)
+            .map_err(|e| internal(format!("the sealed content does not serialize: {e}")))?;
+        let (ciphertext, epoch) = api
+            .mls
+            .encrypt(&group_id, &plaintext)
+            .map_err(|e| internal(format!("mls encrypt: {e}")))?;
+        // Sign the sealed content with the holder's WSCD key (spec §4's content
+        // signature): integrity + a key identity assertion, without x509 yet.
+        let (signature, signer_jwk) = api.sign_sealed(&ciphertext, epoch, &group_id).await?;
+        let mut params = serde_json::Map::new();
+        // Mirror the plaintext deliver shape the relay accepts (minimal `wmp` +
+        // `content_type` + `body`); the §4 sealed payload rides inside `body`,
+        // so the relay carries only ciphertext and never sees the content.
+        params.insert(
+            "wmp".to_owned(),
+            json!({
+                "version": VERSION,
+                "sender": api.participant_id,
+                "session_id": session_id,
+            }),
+        );
+        params.insert("to".to_owned(), json!(to));
+        params.insert(
+            "content_type".to_owned(),
+            json!("application/wmp-mls+json"),
+        );
+        let mut sealed_body = serde_json::Map::new();
+        // `text` carries the ciphertext so the relay (which routes on body.text)
+        // transports it opaquely — the operator sees only this blob.
+        sealed_body.insert("text".to_owned(), json!(ciphertext));
+        sealed_body.insert("encrypted".to_owned(), json!(true));
+        sealed_body.insert("epoch".to_owned(), json!(epoch));
+        sealed_body.insert("mls_group_id".to_owned(), json!(group_id));
+        sealed_body.insert("signature".to_owned(), json!(signature));
+        sealed_body.insert(
+            "identity_assertions".to_owned(),
+            json!([{ "type": "jwk", "jwk": signer_jwk }]),
+        );
+        if let Some(id) = body.in_reply_to.as_deref() {
+            sealed_body.insert("in_reply_to".to_owned(), json!(id));
+        }
+        params.insert("body".to_owned(), serde_json::Value::Object(sealed_body));
+        api.wmp_deliver_sealed(&client, &backend, serde_json::Value::Object(params))
+            .await
+            .map_err(internal)?;
+        return Ok(Json(
+            json!({ "sent": true, "encrypted": true, "epoch": epoch, "to": to_owned }),
+        ));
+    }
+    let message = OutgoingMessage {
+        to: &to,
+        in_reply_to: body.in_reply_to.as_deref(),
+        content_type,
+        text: &body.text,
+    };
+    api.wmp_deliver_on(&client, &backend, &session_id, &message)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "sent": true, "to": to_owned })))
+}
+
+/// `GET /wmp/poll` — read the joined group's mailbox. Returns the members'
+/// messages (the holder's own echoes dropped), each the relay's message
+/// object (`wmp_message_id`, `params.wmp.sender`, `params.body.text`). The
+/// agent drives its own cursor/dedupe over `wmp_message_id`.
+async fn wmp_poll(State(api): State<Api>) -> Result<Json<serde_json::Value>, ApiError> {
+    let (backend, session_id, _group_id) = api.wmp_group().await?;
+    let client = Api::wmp_client()?;
+    let messages = api
+        .wmp_poll_on(&client, &backend, &session_id)
+        .await
+        .map_err(internal)?;
+    let messages: Vec<serde_json::Value> = messages
+        .into_iter()
+        .filter(|message| !is_own_echo(message, &api.participant_id, &session_id))
+        .map(|message| api.open_if_sealed(message))
+        .collect();
+    Ok(Json(json!({ "messages": messages })))
+}
+
+impl Api {
+    /// Mint-or-reuse the holder's WSCD signing key for sealed content; its kid.
+    async fn mls_signer(&self) -> Result<String, ApiError> {
+        let mut guard = self.mls_sign_kid.lock().await;
+        if let Some(kid) = guard.as_ref() {
+            return Ok(kid.clone());
+        }
+        let (kid, _jwk) = self
+            .wscd
+            .generate_key(siros_wscd_manager::Algorithm::ES256)
+            .await
+            .map_err(|e| internal(format!("mls signer key: {e}")))?;
+        *guard = Some(kid.clone());
+        Ok(kid)
+    }
+
+    /// Sign the sealed content (spec §4's content signature) with the holder's
+    /// WSCD key: a compact ES256 JWS over `{ciphertext, epoch, mls_group_id}`
+    /// (keys sorted via `BTreeMap`), plus the signer's public JWK. Verifiable
+    /// with the JWK; a one-line swap to `x5c` once the holder has a cert.
+    async fn sign_sealed(
+        &self,
+        ciphertext: &str,
+        epoch: i64,
+        group_id: &str,
+    ) -> Result<(String, serde_json::Value), ApiError> {
+        let kid = self.mls_signer().await?;
+        let mut content: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        content.insert("ciphertext".to_owned(), json!(ciphertext));
+        content.insert("epoch".to_owned(), json!(epoch));
+        content.insert("mls_group_id".to_owned(), json!(group_id));
+        let payload =
+            serde_json::to_vec(&content).map_err(|e| internal(format!("sign payload: {e}")))?;
+        let header = serde_json::to_vec(&json!({ "alg": "ES256", "kid": kid }))
+            .map_err(|e| internal(format!("sign header: {e}")))?;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let signing_input = format!("{}.{}", b64.encode(&header), b64.encode(&payload));
+        let signature = self
+            .wscd
+            .sign(&kid, signing_input.as_bytes())
+            .await
+            .map_err(|e| internal(format!("mls sign: {e}")))?;
+        let jws = format!("{signing_input}.{}", b64.encode(&signature));
+        let jwk = self
+            .wscd
+            .public_jwk(&kid)
+            .await
+            .map_err(|e| internal(format!("mls signer jwk: {e}")))?;
+        Ok((jws, jwk))
+    }
+
+    /// Deliver an MLS-sealed message (spec §4): the caller built the params
+    /// (`wmp.encrypted`, `epoch`, `mls_group_id`, `ciphertext`); this posts the
+    /// `wmp.message.deliver`, which the relay carries as opaque ciphertext.
+    pub(crate) async fn wmp_deliver_sealed(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        params: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut request = client.post(backend).json(&json!({
+            "jsonrpc": "2.0",
+            "method": "wmp.message.deliver",
+            "params": params,
+        }));
+        if let Some(token) = &self.relay_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("deliver send: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("deliver answered {}", response.status()));
+        }
+        // `wmp.message.deliver` is a notification: the relay returns an empty
+        // body on success. Only a non-empty JSON-RPC `error` is a failure.
+        let answer = response.text().await.unwrap_or_default();
+        if !answer.trim().is_empty() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&answer) {
+                if let Some(err) = value.get("error") {
+                    return Err(format!("deliver rejected: {err}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// If a polled message is MLS-sealed (spec §4, `wmp.encrypted`), decrypt its
+    /// `ciphertext` with the named group and attach the recovered content under
+    /// `params.decrypted` (+ `decrypted_epoch`); a failure attaches
+    /// `params.decrypt_error`. A plaintext message passes through unchanged.
+    pub(crate) fn open_if_sealed(&self, mut message: serde_json::Value) -> serde_json::Value {
+        let body = message.get("params").and_then(|p| p.get("body"));
+        let encrypted = body
+            .and_then(|b| b.get("encrypted"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let group_id = body
+            .and_then(|b| b.get("mls_group_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let ciphertext = body
+            .and_then(|b| b.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        // Clone the message id while the immutable borrow of `body` is still
+        // live, so the mutable borrows below do not conflict.
+        let message_id = message
+            .get("wmp_message_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if !encrypted {
+            return message;
+        }
+        // Return the cached plaintext if this message was opened before.
+        if let Some(id) = message_id.as_deref() {
+            let cached = self
+                .mls_plaintext
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(id).cloned());
+            if let Some(content) = cached {
+                if let Some(params) = message.get_mut("params").and_then(|p| p.as_object_mut()) {
+                    params.insert("decrypted".to_owned(), content);
+                    params.insert("decrypted_cached".to_owned(), json!(true));
+                }
+                return message;
+            }
+        }
+        let (Some(group_id), Some(ciphertext)) = (group_id, ciphertext) else {
+            return message;
+        };
+        let outcome = match self.mls.decrypt(&group_id, &ciphertext) {
+            Ok((plaintext, epoch)) => {
+                match serde_json::from_slice::<serde_json::Value>(&plaintext) {
+                    Ok(content) => Ok((content, epoch)),
+                    Err(e) => Err(format!("the decrypted content is not JSON: {e}")),
+                }
+            }
+            Err(e) => Err(format!("mls decrypt: {e}")),
+        };
+        if let Some(params) = message.get_mut("params").and_then(|p| p.as_object_mut()) {
+            match outcome {
+                Ok((content, epoch)) => {
+                    // Cache the plaintext so later polls of the same message
+                    // return it instead of failing the second decrypt.
+                    if let Some(id) = message_id {
+                        if let Ok(mut cache) = self.mls_plaintext.lock() {
+                            cache.insert(id, content.clone());
+                        }
+                    }
+                    params.insert("decrypted".to_owned(), content);
+                    params.insert("decrypted_epoch".to_owned(), json!(epoch));
+                }
+                Err(detail) => {
+                    params.insert("decrypt_error".to_owned(), json!(detail));
+                }
+            }
+        }
+        message
+    }
+}
+
+/// The cipher-suite body shared by the keypackage and create routes.
+#[derive(Deserialize)]
+struct MlsCipherSuite {
+    /// The MLS cipher suite (default 1 — the MUST-support suite, spec §2.1).
+    #[serde(default)]
+    cipher_suite: Option<i64>,
+}
+
+/// The `/mls/group/add` body.
+#[derive(Deserialize)]
+struct MlsAdd {
+    /// The group to add the member to.
+    group_id: String,
+    /// The member's base64url KeyPackage.
+    key_package: String,
+}
+
+/// The `/mls/group/join` body.
+#[derive(Deserialize)]
+struct MlsJoin {
+    /// The base64url Welcome the adder produced.
+    welcome: String,
+}
+
+/// The `/mls/group/commit` body.
+#[derive(Deserialize)]
+struct MlsCommit {
+    /// The group the commit advances.
+    group_id: String,
+    /// The base64url Commit to process.
+    commit: String,
+}
+
+/// `POST /mls/keypackage` — mint a fresh KeyPackage (spec §2.3) to hand a group
+/// creator so it can add this holder.
+async fn mls_keypackage(
+    State(api): State<Api>,
+    Json(body): Json<MlsCipherSuite>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let suite = body.cipher_suite.unwrap_or(1);
+    let kp = api
+        .mls
+        .generate_key_package(suite)
+        .map_err(|e| internal(format!("mls keypackage: {e}")))?;
+    Ok(Json(json!({
+        "id": kp.id,
+        "cipher_suite": kp.cipher_suite,
+        "key_package": kp.key_package,
+    })))
+}
+
+/// `POST /mls/group/create` — create an MLS group (spec §3.1), epoch 0. The
+/// holder is the sole member; add others with `/mls/group/add`.
+async fn mls_group_create(
+    State(api): State<Api>,
+    Json(body): Json<MlsCipherSuite>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let suite = body.cipher_suite.unwrap_or(1);
+    let (group_id, _welcomes) = api
+        .mls
+        .create_group(suite, "", &[])
+        .map_err(|e| internal(format!("mls create: {e}")))?;
+    // Bind it as the active group so `/wmp/send` with `"mls": {}` seals to it.
+    *api.mls_group.lock().await = Some(group_id.clone());
+    Ok(Json(json!({ "group_id": group_id, "epoch": 0 })))
+}
+
+/// `POST /mls/group/add` — add a member by its KeyPackage (spec §3.3). Returns
+/// the Commit (already merged here) and the Welcome to hand the new member.
+async fn mls_group_add(
+    State(api): State<Api>,
+    Json(body): Json<MlsAdd>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (commit, welcome) = api
+        .mls
+        .add_member(&body.group_id, &body.key_package)
+        .map_err(|e| internal(format!("mls add: {e}")))?;
+    Ok(Json(json!({ "commit": commit, "welcome": welcome })))
+}
+
+/// `POST /mls/group/join` — process a Welcome (spec §3.2): join the group.
+async fn mls_group_join(
+    State(api): State<Api>,
+    Json(body): Json<MlsJoin>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (group_id, epoch) = api
+        .mls
+        .process_welcome(&body.welcome)
+        .map_err(|e| internal(format!("mls join: {e}")))?;
+    // Bind it as the active group so `/wmp/send` with `"mls": {}` seals to it.
+    *api.mls_group.lock().await = Some(group_id.clone());
+    Ok(Json(json!({ "group_id": group_id, "epoch": epoch })))
+}
+
+/// `POST /mls/group/commit` — process an incoming Commit (an add/remove/update
+/// another member produced), advancing this holder's epoch.
+async fn mls_group_commit(
+    State(api): State<Api>,
+    Json(body): Json<MlsCommit>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let epoch = api
+        .mls
+        .process_commit(&body.group_id, &body.commit)
+        .map_err(|e| internal(format!("mls commit: {e}")))?;
+    Ok(Json(json!({ "epoch": epoch })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_own_echo;
+    use serde_json::json;
+
+    fn message(sender: &str, session: &str) -> serde_json::Value {
+        json!({ "params": { "wmp": { "sender": sender, "session_id": session } } })
+    }
+
+    #[test]
+    fn own_echo_matches_participant_or_session() {
+        // Same participant → echo.
+        assert!(is_own_echo(&message("me", "other-sess"), "me", "my-sess"));
+        // Same session → echo.
+        assert!(is_own_echo(&message("someone", "my-sess"), "me", "my-sess"));
+        // A different member on a different session → not an echo.
+        assert!(!is_own_echo(
+            &message("someone", "their-sess"),
+            "me",
+            "my-sess"
+        ));
+    }
+
+    #[test]
+    fn missing_wmp_block_is_not_a_false_echo() {
+        // A message with no `params.wmp` is not treated as our echo: a joined
+        // holder's participant id and session id are never empty.
+        assert!(!is_own_echo(&json!({}), "me", "my-sess"));
+    }
 }

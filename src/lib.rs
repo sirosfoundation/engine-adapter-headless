@@ -302,6 +302,14 @@ impl Holder {
             policy,
             relay_url: config.relay_url.clone(),
             participant_id: config.participant_id.clone(),
+            // The holder's own MLS provider (one keystore for all its groups).
+            mls: Arc::new(
+                wmp_mls::OpenMlsProvider::for_identity(&config.participant_id)
+                    .map_err(|e| format!("the MLS provider does not build: {e}"))?,
+            ),
+            mls_group: Arc::new(tokio::sync::Mutex::new(None)),
+            mls_sign_kid: Arc::new(tokio::sync::Mutex::new(None)),
+            mls_plaintext: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             relay_token: (!config.relay_token.is_empty()).then(|| config.relay_token.clone()),
             joined: Arc::new(tokio::sync::Mutex::new(None)),
             session_id: Arc::new(tokio::sync::Mutex::new(None)),

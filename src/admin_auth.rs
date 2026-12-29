@@ -16,6 +16,8 @@ pub enum AdminScope {
     Sign,
     Join,
     Present,
+    Send,
+    Recv,
 }
 
 impl AdminScope {
@@ -26,6 +28,8 @@ impl AdminScope {
             Self::Sign => "sign",
             Self::Join => "join",
             Self::Present => "present",
+            Self::Send => "send",
+            Self::Recv => "recv",
         }
     }
 }

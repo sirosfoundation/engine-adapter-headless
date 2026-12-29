@@ -124,8 +124,13 @@ async fn tick(
         .and_then(|w| w.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or("joined session carries no session_id")?;
+    // The group's address for the receipt's `to` (the invite's group session).
+    let group_id = joined
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .ok_or("joined state carries no group id")?;
 
-    let messages = poll(api, client, backend, session_id).await?;
+    let messages = api.wmp_poll_on(client, backend, session_id).await?;
     for message in &messages {
         let Some(id) = message.get("wmp_message_id").and_then(|v| v.as_str()) else {
             continue;
@@ -137,21 +142,16 @@ async fn tick(
         // on a request that keeps failing.
         handled.insert(id.to_owned());
 
+        // Never answer our own echoes (same participant or same session).
+        if crate::api::is_own_echo(message, &api.participant_id, session_id) {
+            continue;
+        }
         let params = message.get("params");
         let sender = params
             .and_then(|p| p.get("wmp"))
             .and_then(|w| w.get("sender"))
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let msg_session = params
-            .and_then(|p| p.get("wmp"))
-            .and_then(|w| w.get("session_id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        // Never answer our own echoes.
-        if sender == api.participant_id || msg_session == session_id {
-            continue;
-        }
         // Fail-closed sender gate, when configured.
         if !config.trusted_senders.is_empty() && !config.trusted_senders.contains(sender) {
             continue;
@@ -174,93 +174,27 @@ async fn tick(
                     .unwrap_or("?");
                 eprintln!("[auto-present] presented (flow {flow})");
                 let receipt = format!("presented (flow {flow})");
-                if let Err(err) =
-                    deliver(api, client, backend, session_id, id, &receipt).await
-                {
+                let message = crate::api::OutgoingMessage {
+                    to: &[group_id],
+                    in_reply_to: Some(id),
+                    content_type: "text/plain",
+                    text: &receipt,
+                };
+                if let Err(err) = api.wmp_deliver_on(client, backend, session_id, &message).await {
                     eprintln!("[auto-present] receipt not delivered: {err}");
                 }
             }
             Err(err) => {
                 eprintln!("[auto-present] present failed: {}", err.1);
-                let _ = deliver(
-                    api,
-                    client,
-                    backend,
-                    session_id,
-                    id,
-                    "could not present the requested credential",
-                )
-                .await;
+                let message = crate::api::OutgoingMessage {
+                    to: &[group_id],
+                    in_reply_to: Some(id),
+                    content_type: "text/plain",
+                    text: "could not present the requested credential",
+                };
+                let _ = api.wmp_deliver_on(client, backend, session_id, &message).await;
             }
         }
-    }
-    Ok(())
-}
-
-async fn poll(
-    api: &Api,
-    client: &reqwest::Client,
-    backend: &str,
-    session_id: &str,
-) -> Result<Vec<serde_json::Value>, String> {
-    let mut request = client.post(backend).json(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "wmp.message.poll",
-        "params": {
-            "wmp": {
-                "version": wmp_core::version::VERSION,
-                "sender": api.participant_id,
-                "session_id": session_id,
-            }
-        },
-    }));
-    if let Some(token) = &api.relay_token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await.map_err(|e| format!("poll send: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("poll answered {}", response.status()));
-    }
-    let body: serde_json::Value =
-        response.json().await.map_err(|e| format!("poll answer unreadable: {e}"))?;
-    Ok(body
-        .get("result")
-        .and_then(|r| r.get("messages"))
-        .and_then(|m| m.as_array())
-        .cloned()
-        .unwrap_or_default())
-}
-
-async fn deliver(
-    api: &Api,
-    client: &reqwest::Client,
-    backend: &str,
-    session_id: &str,
-    in_reply_to: &str,
-    text: &str,
-) -> Result<(), String> {
-    // A notification (no id): the relay fans it to the group.
-    let mut request = client.post(backend).json(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "wmp.message.deliver",
-        "params": {
-            "wmp": {
-                "version": wmp_core::version::VERSION,
-                "sender": api.participant_id,
-                "session_id": session_id,
-            },
-            "in_reply_to": in_reply_to,
-            "content_type": "text/plain",
-            "body": { "text": text },
-        },
-    }));
-    if let Some(token) = &api.relay_token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await.map_err(|e| format!("deliver send: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("deliver answered {}", response.status()));
     }
     Ok(())
 }

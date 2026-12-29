@@ -16,6 +16,9 @@ engine-core = { git = "https://github.com/sirosfoundation/siros-wallet-core", re
 engine-ports = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
 engine-adapter-server = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
 wmp-core = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
+# The MLS provider (OpenMLS, wmp-mls spec §4): the holder's own in-process
+# provider, so it owns a single MLS keystore and does the §4 seal/open itself.
+wmp-mls = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
 siros-sdjwt = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
 siros-dcql = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
 siros-codec = { git = "https://github.com/sirosfoundation/siros-wallet-core", rev = "9133454090aa18bb5df7d511ef44e4d80297730f" }
@@ -40,6 +43,8 @@ thiserror = "2"
 # SHA-256 for the push KB-JWT's sd_hash — the exact digest the verifier
 # recomputes from the received presentation (siros-verifier-core src/sdjwt.rs).
 sha2 = "0.11"
+# base64url (no padding) for the sealed content's ES256 JWS signature (spec §4).
+base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
