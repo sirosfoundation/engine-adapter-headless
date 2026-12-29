@@ -77,6 +77,18 @@ pub struct Api {
     /// decrypt it; this cache lets the reader return the earlier plaintext
     /// instead of surfacing a spurious decrypt error.
     pub mls_plaintext: Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    /// The MLS group this holder created and coordinates (spec §3). Set by
+    /// `/mls/group/create`; `None` on a holder that only joins. When set, this
+    /// holder is the group's sole adder: it answers `wmp.mls.keypackage`
+    /// announces over the relay by adding the announcer and broadcasting the
+    /// resulting `wmp.mls.group.add`, so group formation needs no manual ferry.
+    pub mls_owned_group: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Participants this holder (as coordinator) has already added, so a
+    /// repeated KeyPackage announce does not add the same member twice.
+    pub mls_added: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Whether this holder has already announced its KeyPackage to the group
+    /// in the auto-distribution loop (one proactive announce per joined group).
+    pub mls_announced: Arc<tokio::sync::Mutex<bool>>,
     /// The relay's engine bearer, when its /wmp requires one.
     pub relay_token: Option<String>,
     /// The join's result, surfaced by /status.
@@ -1273,6 +1285,192 @@ impl Api {
         Ok(())
     }
 
+    /// Deliver an MLS group-lifecycle control message (spec §3) to the transport
+    /// group over the relay. It rides the same `wmp.message.deliver` the relay
+    /// routes on `to` + `body.text`, so a non-empty `body.text` is set and the
+    /// structured control fields ride alongside under `body`. It is not sealed:
+    /// `open_if_sealed` leaves it alone (no `body.encrypted`).
+    pub(crate) async fn wmp_deliver_control(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        session_id: &str,
+        to: &[&str],
+        control: &str,
+        mut body: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        body.insert("mls_control".to_owned(), json!(control));
+        if !body.contains_key("text") {
+            // Keep the relay (which routes on body.text) from dropping it.
+            body.insert("text".to_owned(), json!(control));
+        }
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "wmp".to_owned(),
+            json!({
+                "version": VERSION,
+                "sender": self.participant_id,
+                "session_id": session_id,
+            }),
+        );
+        params.insert("to".to_owned(), json!(to));
+        params.insert(
+            "content_type".to_owned(),
+            json!("application/wmp-mls-control+json"),
+        );
+        params.insert("body".to_owned(), serde_json::Value::Object(body));
+        self.wmp_deliver_control_post(client, backend, serde_json::Value::Object(params))
+            .await
+    }
+
+    /// Post a control `wmp.message.deliver` (a notification): shares the
+    /// tolerant empty-body handling of [`Api::wmp_deliver_sealed`].
+    async fn wmp_deliver_control_post(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        params: serde_json::Value,
+    ) -> Result<(), String> {
+        self.wmp_deliver_sealed(client, backend, params).await
+    }
+
+    /// Announce this holder's KeyPackage to the transport group so the group's
+    /// coordinator can add it (spec §2.3 over the relay). A fresh KeyPackage
+    /// each call.
+    pub(crate) async fn mls_announce_keypackage(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        session_id: &str,
+        transport_group: &str,
+    ) -> Result<(), String> {
+        let kp = self
+            .mls
+            .generate_key_package(1)
+            .map_err(|e| format!("mls keypackage: {e}"))?;
+        let mut body = serde_json::Map::new();
+        body.insert("cipher_suite".to_owned(), json!(1));
+        body.insert("key_package".to_owned(), json!(kp.key_package));
+        self.wmp_deliver_control(client, backend, session_id, &[transport_group], "keypackage", body)
+            .await
+    }
+
+    /// Process one polled message as an MLS group-lifecycle control message
+    /// (spec §3) for the auto-distribution loop. Returns `Ok(true)` when the
+    /// message was an MLS control (and was handled), `Ok(false)` when it was
+    /// not (the caller falls through to its own handling). The transport group
+    /// is the relay group the holder joined; the MLS group is carried inside.
+    pub(crate) async fn handle_mls_control(
+        &self,
+        client: &reqwest::Client,
+        backend: &str,
+        session_id: &str,
+        transport_group: &str,
+        message: &serde_json::Value,
+    ) -> Result<bool, String> {
+        let body = message.get("params").and_then(|p| p.get("body"));
+        let Some(control) = body
+            .and_then(|b| b.get("mls_control"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(false);
+        };
+        let sender = message
+            .get("params")
+            .and_then(|p| p.get("wmp"))
+            .and_then(|w| w.get("sender"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        match control {
+            // A peer opened an MLS group. If this holder is not already in a
+            // group, announce its KeyPackage so the coordinator adds it.
+            "group.create" => {
+                if self.mls_group.lock().await.is_none() {
+                    self.mls_announce_keypackage(client, backend, session_id, transport_group)
+                        .await?;
+                    eprintln!("[mls-auto] announced keypackage after {sender}'s group.create");
+                }
+                Ok(true)
+            }
+            // A peer announced a KeyPackage. Only the coordinator (the holder
+            // that created the group) adds it, once per participant.
+            "keypackage" => {
+                let Some(group_id) = self.mls_owned_group.lock().await.clone() else {
+                    return Ok(true);
+                };
+                if sender.is_empty() || self.mls_added.lock().await.contains(sender) {
+                    return Ok(true);
+                }
+                let key_package = body
+                    .and_then(|b| b.get("key_package"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("keypackage announce carries no key_package")?;
+                let (commit, welcome) = self
+                    .mls
+                    .add_member(&group_id, key_package)
+                    .map_err(|e| format!("mls add: {e}"))?;
+                let mut add_body = serde_json::Map::new();
+                add_body.insert("group_id".to_owned(), json!(group_id));
+                add_body.insert("participant".to_owned(), json!(sender));
+                add_body.insert("commit".to_owned(), json!(commit));
+                add_body.insert("welcome".to_owned(), json!(welcome));
+                self.wmp_deliver_control(
+                    client,
+                    backend,
+                    session_id,
+                    &[transport_group],
+                    "group.add",
+                    add_body,
+                )
+                .await?;
+                self.mls_added.lock().await.insert(sender.to_owned());
+                eprintln!("[mls-auto] added {sender} to {group_id}");
+                Ok(true)
+            }
+            // A member was added. The named participant processes the Welcome
+            // and joins; existing members advance by processing the Commit.
+            "group.add" => {
+                let group_id = body
+                    .and_then(|b| b.get("group_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let participant = body
+                    .and_then(|b| b.get("participant"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if participant == self.participant_id {
+                    if self.mls_group.lock().await.is_none() {
+                        let welcome = body
+                            .and_then(|b| b.get("welcome"))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("group.add carries no welcome")?;
+                        let (joined_group, epoch) = self
+                            .mls
+                            .process_welcome(welcome)
+                            .map_err(|e| format!("mls join: {e}"))?;
+                        *self.mls_group.lock().await = Some(joined_group.clone());
+                        eprintln!("[mls-auto] joined {joined_group} (epoch {epoch})");
+                    }
+                } else if self.mls_group.lock().await.as_deref() == Some(group_id) {
+                    let commit = body
+                        .and_then(|b| b.get("commit"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or("group.add carries no commit")?;
+                    let epoch = self
+                        .mls
+                        .process_commit(group_id, commit)
+                        .map_err(|e| format!("mls commit: {e}"))?;
+                    eprintln!("[mls-auto] advanced to epoch {epoch} on add of {participant}");
+                }
+                Ok(true)
+            }
+            other => {
+                eprintln!("[mls-auto] ignoring unknown control {other}");
+                Ok(true)
+            }
+        }
+    }
+
     /// If a polled message is MLS-sealed (spec §4, `wmp.encrypted`), decrypt its
     /// `ciphertext` with the named group and attach the recovered content under
     /// `params.decrypted` (+ `decrypted_epoch`); a failure attaches
@@ -1411,8 +1609,34 @@ async fn mls_group_create(
         .mls
         .create_group(suite, "", &[])
         .map_err(|e| internal(format!("mls create: {e}")))?;
-    // Bind it as the active group so `/wmp/send` with `"mls": {}` seals to it.
+    // Bind it as the active group so `/wmp/send` with `"mls": {}` seals to it,
+    // and record it as the group this holder coordinates (auto-distribution:
+    // this holder becomes the sole adder for KeyPackage announces).
     *api.mls_group.lock().await = Some(group_id.clone());
+    *api.mls_owned_group.lock().await = Some(group_id.clone());
+    // Announce the new group to the transport group so joiners send their
+    // KeyPackages. Best-effort: the manual `/mls/*` routes still work if this
+    // holder has not joined a transport group or the broadcast fails.
+    if let Ok((backend, session_id, transport_group)) = api.wmp_group().await {
+        if let Ok(client) = Api::wmp_client() {
+            let mut body = serde_json::Map::new();
+            body.insert("group_id".to_owned(), json!(group_id));
+            body.insert("cipher_suite".to_owned(), json!(suite));
+            if let Err(err) = api
+                .wmp_deliver_control(
+                    &client,
+                    &backend,
+                    &session_id,
+                    &[transport_group.as_str()],
+                    "group.create",
+                    body,
+                )
+                .await
+            {
+                eprintln!("[mls-auto] group.create broadcast: {err}");
+            }
+        }
+    }
     Ok(Json(json!({ "group_id": group_id, "epoch": 0 })))
 }
 

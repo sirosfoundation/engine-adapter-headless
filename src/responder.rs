@@ -25,8 +25,13 @@ use crate::api::Api;
 
 /// The responder's configuration, from the environment.
 pub struct ResponderConfig {
-    /// Whether to run at all (`HOLDER_AUTO_PRESENT` truthy).
+    /// Whether to answer presentation requests (`HOLDER_AUTO_PRESENT` truthy).
     pub enabled: bool,
+    /// Whether to run MLS group auto-distribution (`HOLDER_MLS_AUTO` truthy):
+    /// announce this holder's KeyPackage, and (as coordinator) add announcers
+    /// and process incoming `wmp.mls.group.*` control messages (spec §3), so
+    /// group formation needs no manual KeyPackage/Welcome ferry.
+    pub mls_auto: bool,
     /// How often to poll the group mailbox.
     pub poll_interval: Duration,
     /// The senders whose requests are answered. Empty = answer any member
@@ -57,6 +62,7 @@ impl ResponderConfig {
             .collect();
         Self {
             enabled: env_truthy("HOLDER_AUTO_PRESENT"),
+            mls_auto: env_truthy("HOLDER_MLS_AUTO"),
             poll_interval: Duration::from_secs(secs),
             trusted_senders,
         }
@@ -66,13 +72,17 @@ impl ResponderConfig {
 /// Spawn the responder if `HOLDER_AUTO_PRESENT` is set. A no-op otherwise.
 pub fn spawn(api: Api) {
     let config = ResponderConfig::from_env();
-    if !config.enabled {
-        eprintln!("headless-holder: auto-present responder is off (set HOLDER_AUTO_PRESENT to enable)");
+    if !config.enabled && !config.mls_auto {
+        eprintln!(
+            "headless-holder: responder loop is off (set HOLDER_AUTO_PRESENT and/or HOLDER_MLS_AUTO)"
+        );
         return;
     }
     eprintln!(
-        "headless-holder: auto-present responder on (poll {}s, {} trusted sender(s))",
+        "headless-holder: responder loop on (poll {}s; auto-present {}, mls-auto {}, {} trusted sender(s))",
         config.poll_interval.as_secs(),
+        config.enabled,
+        config.mls_auto,
         config.trusted_senders.len()
     );
     tokio::spawn(run(api, config));
@@ -130,6 +140,28 @@ async fn tick(
         .and_then(|v| v.as_str())
         .ok_or("joined state carries no group id")?;
 
+    // Auto-distribution: announce this holder's KeyPackage once, so a group
+    // coordinator can add it without a manual ferry. Only while not yet in an
+    // MLS group; a holder that creates its own group never reaches this.
+    if config.mls_auto {
+        let announce = {
+            let no_group = api.mls_group.lock().await.is_none();
+            let mut announced = api.mls_announced.lock().await;
+            if no_group && !*announced {
+                *announced = true;
+                true
+            } else {
+                false
+            }
+        };
+        if announce {
+            match api.mls_announce_keypackage(client, backend, session_id, group_id).await {
+                Ok(()) => eprintln!("[mls-auto] announced keypackage (proactive)"),
+                Err(err) => eprintln!("[mls-auto] proactive announce: {err}"),
+            }
+        }
+    }
+
     let messages = api.wmp_poll_on(client, backend, session_id).await?;
     for message in &messages {
         let Some(id) = message.get("wmp_message_id").and_then(|v| v.as_str()) else {
@@ -144,6 +176,25 @@ async fn tick(
 
         // Never answer our own echoes (same participant or same session).
         if crate::api::is_own_echo(message, &api.participant_id, session_id) {
+            continue;
+        }
+        // MLS group-lifecycle control messages (spec §3) drive auto-distribution.
+        // A handled control message is not a presentation request.
+        if config.mls_auto {
+            match api
+                .handle_mls_control(client, backend, session_id, group_id, message)
+                .await
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("[mls-auto] control: {err}");
+                    continue;
+                }
+            }
+        }
+        // Past here is presentation handling, which only runs when enabled.
+        if !config.enabled {
             continue;
         }
         let params = message.get("params");
