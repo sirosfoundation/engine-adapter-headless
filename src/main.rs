@@ -30,6 +30,11 @@ async fn main() {
         }
     };
 
+    // The auto-present responder: off unless HOLDER_AUTO_PRESENT is set.
+    // It polls the joined group's mailbox and presents against a
+    // presentation-request link an agent sends into the group.
+    engine_adapter_headless::responder::spawn(holder.api.clone());
+
     // The engine's WMP surface (the same axum router the standalone
     // engine serves).
     let wmp_app = engine_adapter_server::transport::router(holder.server.clone());
